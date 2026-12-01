@@ -422,6 +422,10 @@ pub struct Session<FS: Filesystem + Send + Sync + 'static> {
     filesystem: Option<Arc<FS>>,
     response_senders: Vec<UnboundedSender<FuseData>>,
     response_receivers: Vec<Option<UnboundedReceiver<FuseData>>>,
+    /// Notifications have a writer of their own: the kernel may block one on
+    /// a lock held by a request whose reply would otherwise queue behind it.
+    notify_sender: UnboundedSender<FuseData>,
+    notify_receiver: Option<UnboundedReceiver<FuseData>>,
     mount_options: MountOptions,
     // ---- Concurrency configuration ----
     /// Number of worker tasks to execute FUSE requests. 0 or 1 keeps legacy inline spawn behavior.
@@ -446,12 +450,15 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
     /// new a fuse filesystem session.
     pub fn new(mount_options: MountOptions) -> Self {
         let (sender, receiver) = unbounded();
+        let (notify_sender, notify_receiver) = unbounded();
 
         Self {
             fuse_connection: None,
             filesystem: None,
             response_senders: vec![sender],
             response_receivers: vec![Some(receiver)],
+            notify_sender,
+            notify_receiver: Some(notify_receiver),
             mount_options,
             // default to legacy behaviour (no explicit pool)
             worker_count: 0,
@@ -520,7 +527,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
     ///
     /// [`notify`]: Notify
     fn get_notify(&self) -> Notify {
-        Notify::new(self.response_senders[0].clone())
+        Notify::new(self.notify_sender.clone())
     }
 }
 
@@ -766,6 +773,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             .response_receivers
             .iter_mut()
             .map(|r| r.take().unwrap())
+            .chain(self.notify_receiver.take())
             .collect();
 
         // Spawn reply tasks independently — they live for the lifetime of the
@@ -4972,5 +4980,38 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
 
             let _ = resp_sender.send(Either::Left(data)).await;
         });
+    }
+}
+
+#[cfg(all(test, feature = "tokio-runtime"))]
+mod tests {
+    use futures_util::StreamExt;
+
+    use super::*;
+
+    struct Idle;
+
+    impl Filesystem for Idle {
+        async fn init(&self, _req: Request) -> Result<ReplyInit> {
+            Ok(ReplyInit::default())
+        }
+
+        async fn destroy(&self, _req: Request) {}
+    }
+
+    /// A notification the kernel holds up must not hold up replies: it goes
+    /// on a writer no reply uses.
+    #[tokio::test]
+    async fn notifications_have_a_writer_of_their_own() {
+        let mut session = Session::<Idle>::new(MountOptions::default()).with_workers(4, 16);
+        session
+            .get_notify()
+            .invalid_entry(1, OsString::from("name"))
+            .await;
+
+        let mut replies = session.response_receivers[0].take().unwrap();
+        assert!(replies.try_next().is_err(), "the notification went to a reply writer");
+        let mut notes = session.notify_receiver.take().unwrap();
+        assert!(notes.next().await.is_some());
     }
 }
