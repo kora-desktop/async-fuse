@@ -4988,6 +4988,12 @@ mod tests {
     use futures_util::StreamExt;
 
     use super::*;
+    use crate::raw::reply::ReplyInit;
+    #[cfg(feature = "file-lock")]
+    use crate::raw::reply::ReplyLock;
+    #[cfg(feature = "file-lock")]
+    use crate::Inode;
+    use crate::Result;
 
     struct Idle;
 
@@ -4997,6 +5003,37 @@ mod tests {
         }
 
         async fn destroy(&self, _req: Request) {}
+
+        #[cfg(feature = "file-lock")]
+        async fn getlk(
+            &self,
+            _req: Request,
+            _inode: Inode,
+            _fh: u64,
+            _lock_owner: u64,
+            _start: u64,
+            _end: u64,
+            _type: u32,
+            _pid: u32,
+        ) -> Result<ReplyLock> {
+            Err(libc::ENOSYS.into())
+        }
+
+        #[cfg(feature = "file-lock")]
+        async fn setlk(
+            &self,
+            _req: Request,
+            _inode: Inode,
+            _fh: u64,
+            _lock_owner: u64,
+            _start: u64,
+            _end: u64,
+            _type: u32,
+            _pid: u32,
+            _block: bool,
+        ) -> Result<()> {
+            Err(libc::ENOSYS.into())
+        }
     }
 
     /// A notification the kernel holds up must not hold up replies: it goes
@@ -5010,7 +5047,10 @@ mod tests {
             .await;
 
         let mut replies = session.response_receivers[0].take().unwrap();
-        assert!(replies.try_next().is_err(), "the notification went to a reply writer");
+        assert!(
+            replies.try_recv().is_err(),
+            "the notification went to a reply writer"
+        );
         let mut notes = session.notify_receiver.take().unwrap();
         assert!(notes.next().await.is_some());
     }
