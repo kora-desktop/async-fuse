@@ -5,6 +5,7 @@
 
 #[cfg(all(target_os = "linux", feature = "unprivileged"))]
 mod detached;
+mod dirplus;
 mod handlers;
 mod utils;
 mod worker;
@@ -963,6 +964,10 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
                                 "may reply interrupted fuse request, ignore this error {}",
                                 err
                             );
+                            break;
+                        }
+                        if is_notification(reply_header) {
+                            warn!(error = %err, "the kernel refused a notification");
                             break;
                         }
                         if let Some((len, err_code, unique)) = reply_header {
@@ -4754,59 +4759,10 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             data.resize(FUSE_OUT_HEADER_SIZE, 0);
 
             let entries = directory_plus.entries;
-            let mut entries = pin!(entries);
+            if let Err(err) = dirplus::fill(&*fs, request, entries, max_size, &mut data).await {
+                reply_error_in_place(err, request, resp_sender).await;
 
-            while let Some(entry) = entries.next().await {
-                let entry = match entry {
-                    Err(err) => {
-                        reply_error_in_place(err, request, resp_sender).await;
-
-                        return;
-                    }
-
-                    Ok(entry) => entry,
-                };
-
-                let name = &entry.name;
-
-                let dir_entry_size = FUSE_DIRENTPLUS_SIZE + name.len();
-
-                let padding_size = get_padding_size(dir_entry_size);
-
-                // Check against max_size (entry_data portion only)
-                if data.len() - FUSE_OUT_HEADER_SIZE + dir_entry_size + padding_size > max_size {
-                    break;
-                }
-
-                let attr = entry.attr;
-
-                let dir_entry = fuse_direntplus {
-                    entry_out: fuse_entry_out {
-                        nodeid: attr.ino,
-                        generation: entry.generation,
-                        entry_valid: entry.entry_ttl.as_secs(),
-                        attr_valid: entry.attr_ttl.as_secs(),
-                        entry_valid_nsec: entry.entry_ttl.subsec_nanos(),
-                        attr_valid_nsec: entry.attr_ttl.subsec_nanos(),
-                        attr: attr.into(),
-                    },
-                    dirent: fuse_dirent {
-                        ino: entry.inode,
-                        off: entry.offset as u64,
-                        namelen: name.len() as u32,
-                        // learn from fuse-rs and golang bazil.org fuse DirentType
-                        r#type: mode_from_kind_and_perm(entry.kind, 0) >> 12,
-                    },
-                };
-
-                get_bincode_config()
-                    .serialize_into(&mut data, &dir_entry)
-                    .expect("won't happened");
-
-                data.extend_from_slice(name.as_bytes());
-
-                // padding
-                data.resize(data.len() + padding_size, 0);
+                return;
             }
 
             // Now fill in the header at the beginning
@@ -5079,6 +5035,13 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
     }
 }
 
+/// Whether a write with `header` (length, error, unique) is a notification.
+/// The kernel checks a notification as it is written, so one it refuses is
+/// refused again, and retrying it would hold up every notification after it.
+fn is_notification(header: Option<(u32, i32, u64)>) -> bool {
+    matches!(header, Some((_, _, 0)))
+}
+
 #[cfg(all(test, feature = "tokio-runtime"))]
 mod tests {
     use futures_util::StreamExt;
@@ -5149,5 +5112,14 @@ mod tests {
         );
         let mut notes = session.notify_receiver.take().unwrap();
         assert!(notes.next().await.is_some());
+    }
+
+    /// A notification the kernel refuses is dropped, not retried: the writer
+    /// would retry it forever and send no notification again.
+    #[test]
+    fn only_a_reply_is_written_again() {
+        assert!(is_notification(Some((41, 3, 0))));
+        assert!(!is_notification(Some((16, 0, 7))));
+        assert!(!is_notification(None));
     }
 }

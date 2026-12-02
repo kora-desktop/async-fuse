@@ -283,6 +283,16 @@ impl InodeNameManager {
         inode
     }
 
+    fn count_lookup(&self, inode: Inode) {
+        if inode == ROOT_INODE {
+            return;
+        }
+        let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        if let Some(record) = state.inode_to_record.get_mut(&inode) {
+            record.lookup_count = record.lookup_count.saturating_add(1);
+        }
+    }
+
     fn forget(&self, inode: Inode, nlookup: u64) {
         if inode == ROOT_INODE {
             return;
@@ -1243,21 +1253,17 @@ where
         while let Some(entry) = entries.next().await {
             let entry = entry?;
 
-            let inode = if entry.name == OsStr::new(".") {
-                parent
+            let (inode, counted) = if entry.name == OsStr::new(".") {
+                (parent, false)
             } else if entry.name == OsStr::new("..") {
-                self.inode_name_manager
-                    .get_parent_inode(parent)
-                    .unwrap_or(ROOT_INODE)
+                let inode = self.inode_name_manager.get_parent_inode(parent);
+                (inode.unwrap_or(ROOT_INODE), false)
             } else {
                 let name = Name::new(parent, entry.name.clone());
-                // The raw reply layer may stop before this eagerly collected
-                // entry fits in the kernel buffer. Do not add a lookup count
-                // until the path API can report which entries were emitted.
-                self.inode_name_manager.get_or_insert_inode(name)
+                (self.inode_name_manager.get_or_insert_inode(name), true)
             };
 
-            entry_list.push(Ok(DirectoryEntryPlus {
+            let entry = DirectoryEntryPlus {
                 inode,
                 generation: 0,
                 kind: entry.kind,
@@ -1266,12 +1272,20 @@ where
                 attr: (inode, entry.attr).into(),
                 entry_ttl: entry.entry_ttl,
                 attr_ttl: entry.attr_ttl,
-            }));
+            };
+            entry_list.push((entry, counted));
         }
 
-        Ok(ReplyDirectoryPlus {
-            entries: stream::iter(entry_list),
-        })
+        // The reply hands the kernel only the entries that fit, and gives
+        // back with forget the one it took that did not: count each as it
+        // is taken.
+        let entries = stream::iter(entry_list).map(|(entry, counted)| {
+            if counted {
+                self.inode_name_manager.count_lookup(entry.inode);
+            }
+            Ok(entry)
+        });
+        Ok(ReplyDirectoryPlus { entries })
     }
 
     async fn rename2(
@@ -1361,5 +1375,114 @@ where
                 flags,
             )
             .await
+    }
+}
+
+#[cfg(all(test, feature = "tokio-runtime"))]
+mod readdirplus_tests {
+    use std::time::{Duration, SystemTime};
+
+    use super::*;
+    use crate::path::reply::{DirectoryEntryPlus as PathEntry, FileAttr as PathAttr};
+    use crate::path::reply::{ReplyDirectoryPlus as PathReply, ReplyInit};
+    use crate::FileType;
+
+    /// A root folder holding `.`, `..` and `f0` to `f9`.
+    struct TenFiles;
+
+    impl PathFilesystem for TenFiles {
+        async fn init(&self, _req: Request) -> Result<ReplyInit> {
+            Ok(ReplyInit::default())
+        }
+
+        async fn destroy(&self, _req: Request) {}
+
+        #[cfg(feature = "file-lock")]
+        async fn getlk(
+            &self,
+            _req: Request,
+            _at: Option<&OsStr>,
+            _fh: u64,
+            _lock_owner: u64,
+            _start: u64,
+            _end: u64,
+            _type: u32,
+            _pid: u32,
+        ) -> Result<crate::raw::reply::ReplyLock> {
+            Err(libc::ENOSYS.into())
+        }
+
+        #[cfg(feature = "file-lock")]
+        async fn setlk(
+            &self,
+            _req: Request,
+            _at: Option<&OsStr>,
+            _fh: u64,
+            _lock_owner: u64,
+            _start: u64,
+            _end: u64,
+            _type: u32,
+            _pid: u32,
+            _block: bool,
+        ) -> Result<()> {
+            Err(libc::ENOSYS.into())
+        }
+
+        async fn readdirplus<'a>(
+            &'a self,
+            _req: Request,
+            _parent: &'a OsStr,
+            _fh: u64,
+            _offset: u64,
+            _lock_owner: u64,
+        ) -> Result<PathReply<impl Stream<Item = Result<PathEntry>> + Send + 'a>> {
+            let names = [".", ".."].map(String::from);
+            let names = names.into_iter().chain((0..10).map(|i| format!("f{i}")));
+            let entries = names.enumerate().map(|(i, name)| {
+                Ok(PathEntry {
+                    kind: FileType::RegularFile,
+                    name: name.into(),
+                    offset: i as i64 + 1,
+                    attr: PathAttr {
+                        size: 0,
+                        blocks: 0,
+                        atime: SystemTime::UNIX_EPOCH,
+                        mtime: SystemTime::UNIX_EPOCH,
+                        ctime: SystemTime::UNIX_EPOCH,
+                        kind: FileType::RegularFile,
+                        perm: 0o644,
+                        nlink: 1,
+                        uid: 0,
+                        gid: 0,
+                        rdev: 0,
+                        blksize: 4096,
+                    },
+                    entry_ttl: Duration::from_secs(1),
+                    attr_ttl: Duration::from_secs(1),
+                })
+            });
+            Ok(PathReply {
+                entries: stream::iter(entries.collect::<Vec<_>>()),
+            })
+        }
+    }
+
+    /// The reply layer stops taking entries once the kernel's buffer is
+    /// full, so only the entries taken hold a lookup.
+    #[tokio::test]
+    async fn only_the_entries_taken_hold_a_lookup() {
+        let bridge = InodePathBridge::new(TenFiles);
+        let reply = bridge.readdirplus(Request::default(), ROOT_INODE, 0, 0, 0);
+        let taken: Vec<_> = reply.await.unwrap().entries.take(5).collect().await;
+
+        let manager = &bridge.inode_name_manager;
+        for (i, entry) in taken.into_iter().enumerate().skip(2) {
+            let inode = entry.unwrap().inode;
+            assert_eq!(manager.lookup_count(inode), Some(1), "f{}", i - 2);
+        }
+        for i in 3..10 {
+            let inode = manager.get_or_insert_inode(Name::new(ROOT_INODE, format!("f{i}").into()));
+            assert_eq!(manager.lookup_count(inode), Some(0), "f{i}");
+        }
     }
 }
