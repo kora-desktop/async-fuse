@@ -21,6 +21,7 @@ use crate::raw::reply::ReplyXAttr;
 use crate::raw::request::Request;
 use crate::{Errno, SetAttr};
 
+use super::dirplus;
 use super::utils::{apply_direct_io, reply_error_in_worker};
 use super::worker::{DispatchCtx, WorkItem};
 pub(super) async fn handle_lookup_inline<FS: Filesystem + Send + Sync + 'static>(
@@ -1894,51 +1895,12 @@ pub(super) async fn handle_readdirplus_inline<FS: Filesystem + Send + Sync + 'st
 
     let max_size = read_in.size as usize;
     let mut entry_data = Vec::with_capacity(max_size);
-    let mut entries = pin!(reply_readdir_plus.entries);
-
-    while let Some(entry_plus) = entries.next().await {
-        let entry_plus = match entry_plus {
-            Err(err) => {
-                let data = reply_error_in_worker(err, item.unique).expect("serialize out_header");
-                let _ = ctx.resp_for(item.unique).unbounded_send(Either::Left(data));
-                return;
-            }
-            Ok(entry_plus) => entry_plus,
-        };
-
-        let name = &entry_plus.name;
-        let dirent_plus_size = FUSE_DIRENTPLUS_SIZE + name.len();
-        let padding_size = get_padding_size(dirent_plus_size);
-
-        if entry_data.len() + dirent_plus_size + padding_size > max_size {
-            break;
-        }
-
-        let entry_out = fuse_entry_out {
-            nodeid: entry_plus.attr.ino,
-            generation: entry_plus.generation,
-            entry_valid: entry_plus.entry_ttl.as_secs(),
-            attr_valid: entry_plus.attr_ttl.as_secs(),
-            entry_valid_nsec: entry_plus.entry_ttl.subsec_nanos(),
-            attr_valid_nsec: entry_plus.attr_ttl.subsec_nanos(),
-            attr: entry_plus.attr.into(),
-        };
-        let dirent_plus = fuse_direntplus {
-            entry_out,
-            dirent: fuse_dirent {
-                ino: entry_plus.inode,
-                off: entry_plus.offset as u64,
-                namelen: name.len() as u32,
-                // learn from fuse-rs and golang bazil.org fuse DirentType
-                r#type: mode_from_kind_and_perm(entry_plus.kind, 0) >> 12,
-            },
-        };
-
-        get_bincode_config()
-            .serialize_into(&mut entry_data, &dirent_plus)
-            .expect("serialize direntplus");
-        entry_data.extend_from_slice(name.as_bytes());
-        entry_data.resize(entry_data.len() + padding_size, 0);
+    let request = Request::from(&item);
+    let entries = reply_readdir_plus.entries;
+    if let Err(err) = dirplus::fill(&*ctx.fs, request, entries, max_size, &mut entry_data).await {
+        let data = reply_error_in_worker(err, item.unique).expect("serialize out_header");
+        let _ = ctx.resp_for(item.unique).unbounded_send(Either::Left(data));
+        return;
     }
 
     let out_header = fuse_out_header {
