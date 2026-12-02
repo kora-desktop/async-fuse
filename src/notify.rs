@@ -20,6 +20,15 @@ use crate::raw::abi::{
 };
 use crate::raw::FuseData;
 
+/// The kernel reads a name in a notification up to a NUL it requires, and
+/// refuses the notification without it.
+fn name_with_nul(name: &OsString) -> Bytes {
+    let mut bytes = Vec::with_capacity(name.len() + 1);
+    bytes.extend_from_slice(name.as_bytes());
+    bytes.push(0);
+    Bytes::from(bytes)
+}
+
 #[derive(Debug, Clone)]
 /// notify kernel there are something need to handle.
 pub struct Notify {
@@ -85,7 +94,8 @@ impl Notify {
 
             NotifyKind::InvalidEntry { parent, name } => {
                 let out_header = fuse_out_header {
-                    len: (FUSE_OUT_HEADER_SIZE + FUSE_NOTIFY_INVAL_ENTRY_OUT_SIZE) as u32,
+                    len: (FUSE_OUT_HEADER_SIZE + FUSE_NOTIFY_INVAL_ENTRY_OUT_SIZE + name.len() + 1)
+                        as u32,
                     error: fuse_notify_code::FUSE_NOTIFY_INVAL_ENTRY as i32,
                     unique: 0,
                 };
@@ -106,9 +116,7 @@ impl Notify {
                     .serialize_into(&mut data, &invalid_entry_out)
                     .expect("vec size is not enough");
 
-                // TODO should I add null at the end?
-
-                Either::Right((data, Bytes::copy_from_slice(name.as_bytes())))
+                Either::Right((data, name_with_nul(name)))
             }
 
             NotifyKind::Delete {
@@ -117,7 +125,8 @@ impl Notify {
                 name,
             } => {
                 let out_header = fuse_out_header {
-                    len: (FUSE_OUT_HEADER_SIZE + FUSE_NOTIFY_DELETE_OUT_SIZE) as u32,
+                    len: (FUSE_OUT_HEADER_SIZE + FUSE_NOTIFY_DELETE_OUT_SIZE + name.len() + 1)
+                        as u32,
                     error: fuse_notify_code::FUSE_NOTIFY_DELETE as i32,
                     unique: 0,
                 };
@@ -139,9 +148,7 @@ impl Notify {
                     .serialize_into(&mut data, &delete_out)
                     .expect("vec size is not enough");
 
-                // TODO should I add null at the end?
-
-                Either::Right((data, Bytes::copy_from_slice(name.as_bytes())))
+                Either::Right((data, name_with_nul(name)))
             }
 
             NotifyKind::Store {
@@ -298,4 +305,55 @@ enum NotifyKind {
         offset: u64,
         size: u32,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::Future;
+
+    use futures_channel::mpsc::unbounded;
+    use futures_util::FutureExt;
+
+    use super::*;
+
+    /// What `send` writes to the kernel through a notifier.
+    fn written<F: Future<Output = ()>>(send: impl FnOnce(Notify) -> F) -> Vec<u8> {
+        let (sender, mut receiver) = unbounded();
+        send(Notify::new(sender))
+            .now_or_never()
+            .expect("an unbounded send never waits");
+        match receiver.try_recv().unwrap() {
+            Either::Left(data) => data,
+            Either::Right((mut data, extra)) => {
+                data.extend_from_slice(&extra);
+                data
+            }
+        }
+    }
+
+    /// Checks `data` as the kernel does (fs/fuse/notify.c): the length in the
+    /// header is all of it, and the name of `namelen` bytes ends in a NUL.
+    fn assert_kernel_takes(data: &[u8], arg_size: usize, name: &[u8]) {
+        let len = u32::from_le_bytes(data[..4].try_into().unwrap()) as usize;
+        assert_eq!(len, data.len());
+        let namelen_at = FUSE_OUT_HEADER_SIZE + arg_size - 8;
+        let namelen = u32::from_le_bytes(data[namelen_at..namelen_at + 4].try_into().unwrap());
+        assert_eq!(namelen as usize, name.len());
+        assert_eq!(data.len(), FUSE_OUT_HEADER_SIZE + arg_size + name.len() + 1);
+        let at = FUSE_OUT_HEADER_SIZE + arg_size;
+        assert_eq!(&data[at..at + name.len()], name);
+        assert_eq!(data.last(), Some(&0));
+    }
+
+    #[test]
+    fn an_entry_invalidation_ends_its_name_with_a_nul() {
+        let data = written(|notify| notify.invalid_entry(1, "notes.txt".into()));
+        assert_kernel_takes(&data, FUSE_NOTIFY_INVAL_ENTRY_OUT_SIZE, b"notes.txt");
+    }
+
+    #[test]
+    fn a_delete_ends_its_name_with_a_nul() {
+        let data = written(|notify| notify.delete(1, 7, "notes.txt".into()));
+        assert_kernel_takes(&data, FUSE_NOTIFY_DELETE_OUT_SIZE, b"notes.txt");
+    }
 }
