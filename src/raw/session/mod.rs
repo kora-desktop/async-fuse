@@ -3,6 +3,8 @@
 //! This module provides the core [`Session`] type for handling FUSE filesystem operations.
 //! It supports both legacy single-threaded mode and modern worker pool mode for better concurrency.
 
+#[cfg(all(target_os = "linux", feature = "unprivileged"))]
+mod detached;
 mod handlers;
 mod utils;
 mod worker;
@@ -116,6 +118,25 @@ use crate::{MountOptions, SetAttr};
 
 #[cfg(target_os = "macos")]
 const MACFUSE_INIT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Runs [`detached::load_root`] off the runtime: the root's getattr waits on
+/// the workers this runtime drives.
+#[cfg(all(target_os = "linux", feature = "unprivileged"))]
+async fn load_root_blocking(mount: std::os::fd::OwnedFd) -> (std::os::fd::OwnedFd, IoResult<()>) {
+    let load = move || {
+        let loaded = detached::load_root(&mount);
+        (mount, loaded)
+    };
+    #[cfg(all(not(feature = "tokio-runtime"), feature = "async-io-runtime"))]
+    return task::spawn_blocking(load).await;
+    #[cfg(any(
+        all(not(feature = "async-io-runtime"), feature = "tokio-runtime"),
+        feature = "io-uring-runtime"
+    ))]
+    task::spawn_blocking(load)
+        .await
+        .expect("loading the mount root panicked")
+}
 
 #[cfg(all(
     feature = "buffer-pool",
@@ -699,6 +720,81 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
                 mount_path: mount_path.to_path_buf(),
                 destroy_notify: notify,
                 #[cfg(all(target_os = "linux", feature = "unprivileged"))]
+                unprivileged: false,
+            }),
+        })
+    }
+
+    /// Mount the filesystem so that it becomes visible only once its root
+    /// carries the attributes the filesystem reports.
+    ///
+    /// The kernel creates the root inode owned by uid 0 and keeps that until
+    /// the first getattr. Where uid 0 is not mapped in the mount's user
+    /// namespace, the kernel refuses to create anything in the root while it
+    /// holds that owner, before asking the filesystem, so a `mkdir` made right
+    /// after the mount appears fails with `EACCES`.
+    ///
+    /// Where this process may mount (`CAP_SYS_ADMIN` over its mount
+    /// namespace, as in a user namespace of its own), this mounts with the new
+    /// mount API, loads the root, and only then attaches the mount at
+    /// `mount_path`. Elsewhere it falls back to
+    /// [`mount_with_unprivileged`](Self::mount_with_unprivileged), whose
+    /// `fusermount3` mounts in the initial user namespace, where uid 0 is
+    /// mapped.
+    #[cfg(all(target_os = "linux", feature = "unprivileged"))]
+    pub async fn mount_when_ready<P: AsRef<Path>>(
+        mut self,
+        fs: FS,
+        mount_path: P,
+    ) -> IoResult<MountHandle> {
+        let mount_path = mount_path.as_ref();
+
+        let context = match detached::open_context() {
+            Ok(context) => context,
+            Err(err) if detached::cannot_mount(&err) => {
+                debug!("cannot mount {mount_path:?} directly ({err}), using fusermount3");
+                return self.mount_with_unprivileged(fs, mount_path).await;
+            }
+            Err(err) => return Err(err),
+        };
+
+        self.mount_empty_check(mount_path).await?;
+
+        let notify = Arc::new(async_notify::Notify::new());
+        let fuse_connection = FuseConnection::new(notify.clone())?;
+        let mount = detached::create(
+            &context,
+            &self.mount_options,
+            fuse_connection.as_fd().as_raw_fd(),
+        )?;
+        drop(context);
+
+        self.fuse_connection.replace(Arc::new(fuse_connection));
+        self.filesystem.replace(Arc::new(fs));
+        let task = task::spawn(self.inner_mount(None));
+
+        let (mount, loaded) = load_root_blocking(mount).await;
+        let attached = loaded.and_then(|()| detached::attach(&mount, mount_path));
+        drop(mount);
+        if let Err(err) = attached {
+            error!("mount {:?} failed: {err}", mount_path);
+            #[cfg(all(not(feature = "tokio-runtime"), feature = "async-io-runtime"))]
+            let _ = task.cancel().await;
+            #[cfg(any(
+                all(not(feature = "async-io-runtime"), feature = "tokio-runtime"),
+                feature = "io-uring-runtime"
+            ))]
+            task.abort();
+            return Err(err);
+        }
+
+        debug!("mount {:?} success", mount_path);
+
+        Ok(MountHandle {
+            inner: Some(MountHandleInner {
+                task,
+                mount_path: mount_path.to_path_buf(),
+                destroy_notify: notify,
                 unprivileged: false,
             }),
         })
