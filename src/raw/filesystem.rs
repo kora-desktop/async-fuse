@@ -501,6 +501,11 @@ pub trait Filesystem {
 
     /// read directory entries, but with their attribute, like [`readdir`][Filesystem::readdir]
     /// + [`lookup`][Filesystem::lookup] at the same time.
+    ///
+    /// The kernel counts a lookup for each entry it receives, except `.`, `..` and an entry
+    /// whose `attr.ino` is 0. A reply takes entries from the stream only while they fit, and
+    /// gives back the first one that does not with [`forget`][Filesystem::forget], so count
+    /// an entry's lookup when the stream yields it.
     async fn readdirplus<'a>(
         &'a self,
         req: Request,
