@@ -869,6 +869,10 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
                             );
                             break;
                         }
+                        if is_notification(reply_header) {
+                            warn!(error = %err, "the kernel refused a notification");
+                            break;
+                        }
                         if let Some((len, err_code, unique)) = reply_header {
                             warn!(
                                 error = %err,
@@ -4983,6 +4987,13 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
     }
 }
 
+/// Whether a write with `header` (length, error, unique) is a notification.
+/// The kernel checks a notification as it is written, so one it refuses is
+/// refused again, and retrying it would hold up every notification after it.
+fn is_notification(header: Option<(u32, i32, u64)>) -> bool {
+    matches!(header, Some((_, _, 0)))
+}
+
 #[cfg(all(test, feature = "tokio-runtime"))]
 mod tests {
     use futures_util::StreamExt;
@@ -5053,5 +5064,14 @@ mod tests {
         );
         let mut notes = session.notify_receiver.take().unwrap();
         assert!(notes.next().await.is_some());
+    }
+
+    /// A notification the kernel refuses is dropped, not retried: the writer
+    /// would retry it forever and send no notification again.
+    #[test]
+    fn only_a_reply_is_written_again() {
+        assert!(is_notification(Some((41, 3, 0))));
+        assert!(!is_notification(Some((16, 0, 7))));
+        assert!(!is_notification(None));
     }
 }
