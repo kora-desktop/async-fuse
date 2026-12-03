@@ -48,6 +48,8 @@ pub struct MountOptions {
     pub(crate) handle_killpriv: bool,
     pub(crate) posix_acl: bool,
     pub(crate) write_back: bool,
+    #[cfg(feature = "passthrough")]
+    pub(crate) passthrough: bool,
     pub(crate) direct_io: bool,
     pub(crate) async_dio: bool,
     pub(crate) force_readdir_plus: bool,
@@ -95,6 +97,8 @@ impl Default for MountOptions {
             handle_killpriv: false,
             posix_acl: false,
             write_back: false,
+            #[cfg(feature = "passthrough")]
+            passthrough: false,
             direct_io: false,
             async_dio: false,
             force_readdir_plus: false,
@@ -222,6 +226,23 @@ impl MountOptions {
     /// if enable this feature, when write flags has `FUSE_WRITE_CACHE`, file handle is guessed.
     pub fn write_back(&mut self, write_back: bool) -> &mut Self {
         self.write_back = write_back;
+
+        self
+    }
+
+    /// Ask the kernel for FUSE passthrough (Linux 6.9+), default is disable. Opens replied with
+    /// [`FOPEN_PASSTHROUGH`](crate::raw::flags::FOPEN_PASSTHROUGH) and a backing id then read and
+    /// write the backing file in the kernel, without a request to the filesystem.
+    ///
+    /// # Notes:
+    ///
+    /// The kernel refuses passthrough together with [`write_back`](Self::write_back), so this
+    /// asks for it only when write back is off. Backing files must live on a filesystem that is
+    /// not itself stacked (ext4, btrfs, xfs, tmpfs; not overlayfs or another FUSE mount).
+    /// [`Notify::passthrough`](crate::notify::Notify::passthrough) tells whether the kernel agreed.
+    #[cfg(feature = "passthrough")]
+    pub fn passthrough(&mut self, passthrough: bool) -> &mut Self {
+        self.passthrough = passthrough;
 
         self
     }

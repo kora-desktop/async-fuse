@@ -1,6 +1,7 @@
 //! notify kernel.
 
 use std::ffi::OsString;
+use std::os::fd::{BorrowedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 
 use bincode::Options;
@@ -33,11 +34,35 @@ fn name_with_nul(name: &OsString) -> Bytes {
 /// notify kernel there are something need to handle.
 pub struct Notify {
     sender: UnboundedSender<FuseData>,
+    device: Option<RawFd>,
+    passthrough: bool,
 }
 
 impl Notify {
     pub(crate) fn new(sender: UnboundedSender<FuseData>) -> Self {
-        Self { sender }
+        Self {
+            sender,
+            device: None,
+            passthrough: false,
+        }
+    }
+
+    pub(crate) fn with_device(mut self, device: RawFd, passthrough: bool) -> Self {
+        self.device = Some(device);
+        self.passthrough = passthrough;
+        self
+    }
+
+    /// The session's `/dev/fuse` descriptor, for the passthrough backing ioctls. It stays
+    /// valid while the session runs; `None` outside `init`.
+    pub fn device(&self) -> Option<BorrowedFd<'_>> {
+        // SAFETY: the session keeps the connection open for as long as it serves requests.
+        self.device.map(|fd| unsafe { BorrowedFd::borrow_raw(fd) })
+    }
+
+    /// Whether the kernel agreed to FUSE passthrough at `init`.
+    pub fn passthrough(&self) -> bool {
+        self.passthrough
     }
 
     /// notify kernel there are something need to handle. If notify failed, the `kind` will be

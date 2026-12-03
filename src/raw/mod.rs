@@ -27,6 +27,7 @@ mod filesystem;
 pub mod flags;
 pub mod logfs;
 mod object_safe_filesystem;
+pub mod passthrough;
 pub mod reply;
 mod request;
 pub(crate) mod session;

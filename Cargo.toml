@@ -27,6 +27,7 @@ async-io-runtime = [
 file-lock = []
 unprivileged = ["nix/socket", "dep:which"]
 buffer-pool = []
+passthrough = []
 
 [dependencies]
 async-fs = { version = "2.1.1", optional = true }

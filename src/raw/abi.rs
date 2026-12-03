@@ -204,6 +204,17 @@ pub const FUSE_READ_LOCKOWNER: u32 = 1 << 1;
 pub const FOPEN_DIRECT_IO: u32 = 1 << 0;
 pub const FOPEN_KEEP_CACHE: u32 = 1 << 1;
 pub const FOPEN_NONSEEKABLE: u32 = 1 << 2;
+/// Do reads and writes of this open on the backing file named by `backing_id` (Linux 6.9+).
+pub const FOPEN_PASSTHROUGH: u32 = 1 << 7;
+
+/// `fuse_init_in.flags2` and `fuse_init_out.flags2` are valid.
+pub const FUSE_INIT_EXT: u32 = 1 << 30;
+
+/// `FUSE_PASSTHROUGH` (bit 37), as a bit of `flags2`.
+pub const FUSE_PASSTHROUGH_FLAGS2: u32 = 1 << (37 - 32);
+
+/// Backing files on a filesystem stacked deeper than this are refused.
+pub const PASSTHROUGH_MAX_STACK_DEPTH: u32 = 1;
 
 // IOCTL flags
 #[allow(dead_code)]
@@ -749,7 +760,7 @@ pub const FUSE_OPEN_OUT_SIZE: usize = mem::size_of::<fuse_open_out>();
 pub struct fuse_open_out {
     pub fh: u64,
     pub open_flags: u32,
-    pub(crate) _padding: u32,
+    pub backing_id: i32,
 }
 
 #[derive(Debug, Deserialize)]
@@ -894,6 +905,15 @@ pub struct fuse_init_in {
     pub flags: u32,
 }
 
+/// The part of `fuse_init_in` after `flags`, which kernels since 5.17 send.
+#[derive(Debug, Default, Deserialize)]
+#[allow(non_camel_case_types)]
+pub struct fuse_init_in_ext {
+    pub flags2: u32,
+}
+
+pub const FUSE_INIT_IN_SIZE: usize = 16;
+
 pub const FUSE_INIT_OUT_SIZE: usize = mem::size_of::<fuse_init_out>();
 
 #[derive(Debug, Serialize)]
@@ -911,7 +931,7 @@ pub struct fuse_init_out {
     pub max_pages: u16,
     pub map_alignment: u16,
     pub flags2: u32,
-    pub max_read: u32,
+    pub max_stack_depth: u32,
     pub unused: [u32; 6],
 }
 
