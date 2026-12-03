@@ -36,7 +36,7 @@ use std::os::unix::ffi::OsStringExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::pin::{pin, Pin};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::task::Context;
 use std::task::Poll;
 #[cfg(target_os = "macos")]
@@ -1007,7 +1007,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
     async fn init_filesystem(
         &mut self,
         fs: &FS,
-        fuse_connection: &FuseConnection,
+        fuse_connection: &Arc<FuseConnection>,
     ) -> IoResult<NonZeroU32> {
         use std::io::ErrorKind;
 
@@ -1578,7 +1578,7 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         &mut self,
         request: Request,
         data: &[u8],
-        fuse_connection: &FuseConnection,
+        fuse_connection: &Arc<FuseConnection>,
         fs: &FS,
     ) -> IoResult<NonZeroU32> {
         let init_in = match get_bincode_config().deserialize::<fuse_init_in>(data) {
@@ -1815,9 +1815,8 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
 
             reply_flags |= FUSE_INIT_EXT;
         }
-        let notify = self
-            .get_notify()
-            .with_device(fuse_connection.as_fd().as_raw_fd(), passthrough);
+        let device: Weak<FuseConnection> = Arc::downgrade(fuse_connection);
+        let notify = self.get_notify().with_device(device, passthrough);
 
         let init_reply = match fs.init_with_notify(request, notify).await {
             Ok(reply) => reply,

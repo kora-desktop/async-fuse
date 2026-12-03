@@ -1,8 +1,10 @@
 //! notify kernel.
 
 use std::ffi::OsString;
-use std::os::fd::{BorrowedFd, RawFd};
+use std::io;
+use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
+use std::sync::Weak;
 
 use bincode::Options;
 use bytes::{Buf, Bytes};
@@ -34,7 +36,8 @@ fn name_with_nul(name: &OsString) -> Bytes {
 /// notify kernel there are something need to handle.
 pub struct Notify {
     sender: UnboundedSender<FuseData>,
-    device: Option<RawFd>,
+    /// The session's connection, which goes away when the session ends.
+    device: Option<Weak<dyn AsFd + Send + Sync>>,
     passthrough: bool,
 }
 
@@ -47,17 +50,24 @@ impl Notify {
         }
     }
 
-    pub(crate) fn with_device(mut self, device: RawFd, passthrough: bool) -> Self {
+    pub(crate) fn with_device(
+        mut self,
+        device: Weak<dyn AsFd + Send + Sync>,
+        passthrough: bool,
+    ) -> Self {
         self.device = Some(device);
         self.passthrough = passthrough;
         self
     }
 
-    /// The session's `/dev/fuse` descriptor, for the passthrough backing ioctls. It stays
-    /// valid while the session runs; `None` outside `init`.
-    pub fn device(&self) -> Option<BorrowedFd<'_>> {
-        // SAFETY: the session keeps the connection open for as long as it serves requests.
-        self.device.map(|fd| unsafe { BorrowedFd::borrow_raw(fd) })
+    /// A copy of the session's `/dev/fuse` descriptor, for the passthrough backing ioctls.
+    /// Fails with `NotConnected` outside `init` and once the session has ended.
+    pub fn device(&self) -> io::Result<OwnedFd> {
+        let connection = self.device.as_ref().and_then(Weak::upgrade);
+        let Some(connection) = connection else {
+            return Err(io::ErrorKind::NotConnected.into());
+        };
+        connection.as_fd().try_clone_to_owned()
     }
 
     /// Whether the kernel agreed to FUSE passthrough at `init`.
@@ -374,6 +384,38 @@ mod tests {
     fn an_entry_invalidation_ends_its_name_with_a_nul() {
         let data = written(|notify| notify.invalid_entry(1, "notes.txt".into()));
         assert_kernel_takes(&data, FUSE_NOTIFY_INVAL_ENTRY_OUT_SIZE, b"notes.txt");
+    }
+
+    #[test]
+    fn the_device_is_given_only_while_the_session_holds_it() {
+        let (sender, _receiver) = unbounded();
+        assert!(Notify::new(sender.clone()).device().is_err());
+
+        let connection = std::sync::Arc::new(std::fs::File::open("/dev/null").unwrap());
+        let device: Weak<std::fs::File> = std::sync::Arc::downgrade(&connection);
+        let notify = Notify::new(sender).with_device(device, true);
+        let copy = notify.clone();
+        let given = notify.device().unwrap();
+        let same = |fd: &OwnedFd| {
+            use std::os::unix::fs::MetadataExt;
+            let file = std::fs::File::from(fd.try_clone().unwrap());
+            let meta = file.metadata().unwrap();
+            (meta.dev(), meta.ino(), meta.rdev())
+        };
+        assert_eq!(
+            same(&given),
+            same(&connection.as_fd().try_clone_to_owned().unwrap())
+        );
+
+        // A copy of the notifier kept past the session gives nothing, and the
+        // descriptor it gave earlier stays its holder's own.
+        drop(connection);
+        drop(notify);
+        assert_eq!(
+            copy.device().unwrap_err().kind(),
+            io::ErrorKind::NotConnected
+        );
+        same(&given);
     }
 
     #[test]
