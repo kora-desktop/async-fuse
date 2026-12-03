@@ -521,6 +521,13 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         self
     }
 
+    fn passthrough_wanted(&self) -> bool {
+        #[cfg(feature = "passthrough")]
+        return self.mount_options.passthrough;
+        #[cfg(not(feature = "passthrough"))]
+        return false;
+    }
+
     fn response_sender(&self) -> &UnboundedSender<FuseData> {
         &self.response_senders[0]
     }
@@ -1606,6 +1613,15 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
         };
 
         debug!("fuse_init {:?}", init_in);
+        let init_flags2 = data
+            .get(FUSE_INIT_IN_SIZE..)
+            .and_then(|rest| {
+                get_bincode_config()
+                    .deserialize::<fuse_init_in_ext>(rest)
+                    .ok()
+            })
+            .unwrap_or_default()
+            .flags2;
 
         let mut reply_flags = 0;
 
@@ -1792,7 +1808,18 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             reply_flags |= FUSE_XTIMES;
         }
 
-        let init_reply = match fs.init_with_notify(request, self.get_notify()).await {
+        let passthrough = self.passthrough_wanted()
+            && crate::raw::passthrough::negotiate(init_in.flags, init_flags2, reply_flags);
+        if passthrough {
+            debug!("enable FUSE_PASSTHROUGH");
+
+            reply_flags |= FUSE_INIT_EXT;
+        }
+        let notify = self
+            .get_notify()
+            .with_device(fuse_connection.as_fd().as_raw_fd(), passthrough);
+
+        let init_reply = match fs.init_with_notify(request, notify).await {
             Ok(reply) => reply,
             Err(err) => {
                 let init_out_header = fuse_out_header {
@@ -1850,8 +1877,16 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             time_gran: DEFAULT_TIME_GRAN,
             max_pages: DEFAULT_MAX_PAGES,
             map_alignment: DEFAULT_MAP_ALIGNMENT,
-            flags2: 0x1, // FUSE_HAS_MAX_READ — tells kernel max_read is valid
-            max_read: 4 * 1024 * 1024,
+            flags2: if passthrough {
+                FUSE_PASSTHROUGH_FLAGS2
+            } else {
+                0
+            },
+            max_stack_depth: if passthrough {
+                PASSTHROUGH_MAX_STACK_DEPTH
+            } else {
+                0
+            },
             unused: [0; 6],
         };
 

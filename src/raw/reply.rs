@@ -229,6 +229,8 @@ pub struct ReplyOpen {
     pub fh: u64,
     /// the flags.
     pub flags: u32,
+    /// The backing file of a `FOPEN_PASSTHROUGH` open, as registered with the kernel; 0 for none.
+    pub backing_id: i32,
 }
 
 impl From<ReplyOpen> for fuse_open_out {
@@ -236,7 +238,7 @@ impl From<ReplyOpen> for fuse_open_out {
         fuse_open_out {
             fh: opened.fh,
             open_flags: opened.flags,
-            _padding: 0,
+            backing_id: opened.backing_id,
         }
     }
 }
@@ -396,7 +398,7 @@ impl From<ReplyCreated> for (fuse_entry_out, fuse_open_out) {
         let open_out = fuse_open_out {
             fh: created.fh,
             open_flags: created.flags,
-            _padding: 0,
+            backing_id: 0,
         };
 
         (entry_out, open_out)
